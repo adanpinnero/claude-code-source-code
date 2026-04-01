@@ -357,12 +357,11 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
     # Simulate a flaky function
-    call_count = 0
+    call_count = [0]
 
     def flaky_operation(ctx: RetryContext) -> str:
-        nonlocal call_count
-        call_count += 1
-        if call_count < 3:
+        call_count[0] += 1
+        if call_count[0] < 3:
             err = Exception("Service Unavailable")
             err.status_code = 503  # type: ignore[attr-defined]
             raise err
@@ -371,7 +370,7 @@ if __name__ == "__main__":
     handler = RetryHandler(max_retries=5)
     result = handler.run(flaky_operation, RetryContext(model="claude-sonnet-4-6"))
     print(f"\nResult: {result}")
-    print(f"Total calls: {call_count}")
+    print(f"Total calls: {call_count[0]}")
 
     # Test delay calculation
     for i in range(1, 6):

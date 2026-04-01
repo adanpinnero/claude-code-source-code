@@ -24,8 +24,6 @@ import copy
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from autogen import ConversableAgent  # type: ignore
-
 from .token_manager import TokenManager, TokenUsage, estimate_message_list_tokens
 
 # ---------------------------------------------------------------------------
