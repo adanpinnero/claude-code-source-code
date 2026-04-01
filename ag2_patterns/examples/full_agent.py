@@ -7,17 +7,27 @@ Fuente original (TypeScript):
   - src/QueryEngine.ts        — submitMessage() + tool execution loop
   - src/services/            — tool orchestration, compact, retry, permissions
   - src/utils/systemPrompt.ts — buildEffectiveSystemPrompt()
+  - src/tools/               — ALL standard tools (bash, edit, glob, grep, web, todo, ...)
+  - src/cost-tracker.ts      — token cost tracking
+  - src/services/mcp/        — MCP server integration
 
 Demonstrates (no API key required for demo_without_llm()):
-  1. _partition_tool_calls()   — safe/unsafe tool batching
-  2. AutoCompactCircuitBreaker — failure-tolerant compaction
-  3. ContextWindowConfig        — effective/compact/blocking thresholds
-  4. get_git_context()          — dynamic git context in system prompt
-  5. get_claude_md_context()    — CLAUDE.md injection in system prompt
-  6. StateManager + ConversationMemory — session state and recall
-  7. PermissionManager           — tool permission deny
-  8. ToolResultBudget            — large-output spill detection
-  9. DependencyGraph             — topological task scheduling
+   1. _partition_tool_calls()    — safe/unsafe tool batching
+   2. AutoCompactCircuitBreaker  — failure-tolerant compaction
+   3. ContextWindowConfig         — effective/compact/blocking thresholds
+   4. get_git_context()           — dynamic git context in system prompt
+   5. get_claude_md_context()     — CLAUDE.md injection in system prompt
+   6. StateManager + ConversationMemory — session state and recall
+   7. PermissionManager            — tool permission deny
+   8. ToolResultBudget             — large-output spill detection
+   9. DependencyGraph              — topological task scheduling
+  10. str_replace / file_insert   — FileEditTool pattern
+  11. web_fetch / web_search      — WebFetchTool / WebSearchTool
+  12. todo_write                  — TodoWriteTool task list management
+  13. notebook_edit               — NotebookEditTool Jupyter editing
+  14. QueryLoop                   — main agentic query loop (no-LLM mode)
+  15. CostTracker                 — per-turn token cost accounting
+  16. StubMCPClient               — MCP tool registration and execution
 
 AG2 integration patterns (used when config_list is provided):
   - OAI_CONFIG_LIST → get_config_list() → ConversableAgent(llm_config=...)
@@ -25,6 +35,7 @@ AG2 integration patterns (used when config_list is provided):
   - human_input_mode="NEVER" for autonomous execution
   - agent.register_hook("process_message_before_send",
                         ctx_manager.transform_messages_hook)
+  - QueryLoop.register_as_reply_func(agent) — injects loop into AG2 agent
 
 Usage (no LLM required):
     python3 ag2_patterns/examples/full_agent.py
@@ -47,11 +58,19 @@ from ag2_patterns.context.context_window import (
     ContextWindowConfig,
     ContextWindowManager,
 )
+from ag2_patterns.context.cost_tracker import CostTracker, format_cost
 from ag2_patterns.execution.permission_manager import (
     PermissionBehavior,
     PermissionMode,
     PermissionResult,
     make_safe_mode_manager,
+)
+from ag2_patterns.execution.query_loop import (
+    LLMAdapter,
+    LoopEvent,
+    QueryLoop,
+    QueryLoopConfig,
+    build_query_loop,
 )
 from ag2_patterns.execution.sandbox import CommandSandbox
 from ag2_patterns.memory.conversation_memory import ConversationMemory
@@ -62,6 +81,8 @@ from ag2_patterns.prompts.prompt_composer import PromptComposer, PromptConfig
 from ag2_patterns.prompts.templates import get_claude_md_context, get_git_context
 from ag2_patterns.retry.output_validator import OutputValidator
 from ag2_patterns.retry.retry_handler import RetryHandler
+from ag2_patterns.tools.builtin_tools import register_all_builtin_tools
+from ag2_patterns.tools.mcp_client import StubMCPClient, register_stub_mcp_tools
 from ag2_patterns.tools.schemas import (
     BASH_TOOL_SCHEMA,
     FILE_READ_TOOL_SCHEMA,
@@ -218,6 +239,11 @@ class FullAgent:
         # tools/
         self.registry = ToolRegistry()
         _build_tools(self.registry, self.state, self.sandbox)
+        # Register ALL built-in tools (str_replace, web_fetch, web_search, todo_write, notebook_edit, agent)
+        register_all_builtin_tools(self.registry, allowed_cwd=self.cwd, llm_config=self.llm_config)
+
+        # cost tracking
+        self.cost_tracker = CostTracker()
 
         # Audit hook: log every tool call
         self.hooks = ToolHookRegistry()
@@ -261,6 +287,16 @@ class FullAgent:
 
         # planning/
         self.planner = TaskPlanner(llm_config=self.llm_config)
+
+        # execution/ — query loop (mirrors QueryEngine.runQuery)
+        self.query_loop = build_query_loop(
+            registry=self.registry,
+            llm_config=self.llm_config,
+            system_prompt=self.system_prompt() if self.llm_config else "",
+            config=QueryLoopConfig(context_limit=200_000, max_turns=50),
+            hooks=self.hooks,
+            result_budget=self.result_budget,
+        )
 
     def system_prompt(self) -> str:
         """
@@ -545,6 +581,132 @@ def demo_without_llm() -> None:
         except StopIteration:
             pass
         print("    ✓ all batches correct")
+
+        # ----------------------------------------------------------------
+        # 9. str_replace / file_insert (FileEditTool)
+        # ----------------------------------------------------------------
+        print("\n[9] str_replace / file_insert (FileEditTool):")
+        test_py = Path(tmpdir) / "hello.py"
+        test_py.write_text("def greet():\n    print('hello')\n", encoding="utf-8")
+
+        edit_exec = ToolExecutor(agent.registry)
+        r_edit = edit_exec.execute("str_replace", {
+            "file_path": str(test_py),
+            "old_str": "print('hello')",
+            "new_str": "print('Hello, AG2!')",
+        })
+        assert not r_edit.is_error, f"str_replace failed: {r_edit.content}"
+        assert "Hello, AG2!" in test_py.read_text()
+        print(f"    str_replace: {r_edit.content} ✓")
+
+        r_ins = edit_exec.execute("file_insert", {
+            "file_path": str(test_py),
+            "insert_line": 0,
+            "new_str": "# auto-generated\n",
+        })
+        assert not r_ins.is_error
+        assert test_py.read_text().startswith("# auto-generated")
+        print(f"    file_insert: {r_ins.content} ✓")
+
+        # ----------------------------------------------------------------
+        # 10. todo_write (TodoWriteTool)
+        # ----------------------------------------------------------------
+        print("\n[10] todo_write (TodoWriteTool):")
+        r_todo = edit_exec.execute("todo_write", {"todos": [
+            {"id": "1", "content": "Analyze repo",  "status": "completed",  "priority": "high"},
+            {"id": "2", "content": "Write tests",   "status": "in_progress","priority": "medium"},
+            {"id": "3", "content": "Deploy",         "status": "pending",    "priority": "low"},
+        ]})
+        assert not r_todo.is_error
+        assert "completed" in r_todo.content.lower() or "✓" in r_todo.content
+        print(f"    {r_todo.content.splitlines()[0]} ✓")
+
+        # ----------------------------------------------------------------
+        # 11. web_search stub (WebSearchTool)
+        # ----------------------------------------------------------------
+        print("\n[11] web_search (WebSearchTool stub):")
+        r_ws = edit_exec.execute("web_search", {"query": "AG2 AutoGen patterns"})
+        # Returns either real results or stub when offline
+        assert not r_ws.is_error
+        print(f"    web_search returned {len(r_ws.content)} chars ✓")
+
+        # ----------------------------------------------------------------
+        # 12. notebook_edit (NotebookEditTool)
+        # ----------------------------------------------------------------
+        print("\n[12] notebook_edit (NotebookEditTool):")
+        import json as _json
+        nb_path = Path(tmpdir) / "demo.ipynb"
+        nb_path.write_text(_json.dumps({
+            "nbformat": 4, "nbformat_minor": 5,
+            "metadata": {},
+            "cells": [
+                {"cell_type": "code", "source": "x = 1", "metadata": {}, "outputs": [], "execution_count": None},
+                {"cell_type": "markdown", "source": "# Title", "metadata": {}},
+            ],
+        }), encoding="utf-8")
+
+        r_nb = edit_exec.execute("notebook_edit", {
+            "notebook_path": str(nb_path),
+            "cell_number": 0,
+            "new_source": "x = 42  # edited by AG2",
+            "cell_type": "code",
+            "mode": "replace",
+        })
+        assert not r_nb.is_error, f"notebook_edit failed: {r_nb.content}"
+        nb_data = _json.loads(nb_path.read_text())
+        assert nb_data["cells"][0]["source"] == "x = 42  # edited by AG2"
+        print(f"    notebook_edit: {r_nb.content} ✓")
+
+        # ----------------------------------------------------------------
+        # 13. QueryLoop (no-LLM run)
+        # ----------------------------------------------------------------
+        print("\n[13] QueryLoop (no-LLM tool execution pipeline):")
+        loop = build_query_loop(agent.registry)
+        tc = [
+            {"name": "glob_files",  "input": {"pattern": "*.py", "path": tmpdir}, "id": "ql1"},
+            {"name": "todo_write",  "input": {"todos": [
+                {"id": "x", "content": "query loop test", "status": "pending", "priority": "high"}
+            ]}, "id": "ql2"},
+        ]
+        loop_events = list(loop.run_iter_nollm(tc))
+        results = [e for e in loop_events if e.event_type == "tool_result"]
+        assert len(results) == 2, f"Expected 2 results, got {len(results)}"
+        assert loop_events[-1].event_type == "done"
+        print(f"    QueryLoop emitted {len(loop_events)} events, {len(results)} tool results ✓")
+
+        # Verify config
+        cfg = QueryLoopConfig(context_limit=200_000)
+        assert cfg.max_turns == 50
+        assert cfg.max_chain_depth == 5
+        print(f"    QueryLoopConfig: max_turns={cfg.max_turns}, depth={cfg.max_chain_depth} ✓")
+
+        # ----------------------------------------------------------------
+        # 14. CostTracker (cost-tracker.ts)
+        # ----------------------------------------------------------------
+        print("\n[14] CostTracker (token cost tracking):")
+        tracker = CostTracker()
+        t1 = tracker.track("claude-sonnet-4-6", input_tokens=5000, output_tokens=400, duration_ms=1200)
+        t2 = tracker.track("claude-sonnet-4-6", input_tokens=3000, output_tokens=200, duration_ms=800)
+        assert tracker.turn_count == 2
+        assert tracker.total_input_tokens == 8000
+        assert tracker.total_cost_usd > 0
+        print(f"    {tracker.format_session_summary().splitlines()[0]}")
+        print(f"    Total cost: {format_cost(tracker.total_cost_usd)} ✓")
+
+        # ----------------------------------------------------------------
+        # 15. MCP stub client (MCPTool)
+        # ----------------------------------------------------------------
+        print("\n[15] MCP stub client (MCPTool pattern):")
+        mcp_registry = ToolRegistry()
+        register_stub_mcp_tools(mcp_registry, server_name="demo_mcp")
+        mcp_executor = ToolExecutor(mcp_registry)
+
+        r_mcp = mcp_executor.execute("demo_mcp__echo", {"text": "Hello from MCP!"})
+        assert not r_mcp.is_error, f"MCP tool failed: {r_mcp.content}"
+        assert "demo_mcp" in r_mcp.content
+        print(f"    demo_mcp__echo: '{r_mcp.content[:60]}' ✓")
+        mcp_tools = mcp_registry.filter_by_tag("mcp")
+        print(f"    MCP tools registered: {[t.name for t in mcp_tools]} ✓")
 
         # ----------------------------------------------------------------
         # Done
