@@ -38,9 +38,12 @@ from .templates import (
     SNIPPET_TASK_BUDGET,
     SNIPPET_PLAN_MODE,
     SNIPPET_APPEND_INSTRUCTIONS,
+    SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
     PromptTemplate,
     build_env_context,
     build_agent_list_context,
+    get_git_context,
+    get_claude_md_context,
 )
 
 
@@ -160,6 +163,20 @@ class PromptComposer:
 
         # Conditional snippets
         sections.extend(self._build_snippets(config))
+
+        # Dynamic context (git state + CLAUDE.md) — mirrors
+        # buildEffectiveSystemPrompt() inserting dynamic content after
+        # the static, cache-friendly prefix.
+        if config.cwd:
+            dynamic_parts: list[str] = []
+            git_ctx = get_git_context(config.cwd)
+            if git_ctx:
+                dynamic_parts.append(git_ctx)
+            claude_md = get_claude_md_context(config.cwd)
+            if claude_md:
+                dynamic_parts.append(claude_md)
+            if dynamic_parts:
+                sections.append(SYSTEM_PROMPT_DYNAMIC_BOUNDARY + "\n\n".join(dynamic_parts))
 
         # Append at end (mirrors appendSystemPrompt)
         if config.append_system_prompt:

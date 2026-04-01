@@ -20,8 +20,10 @@ Patrones extraídos:
 
 from __future__ import annotations
 
+import functools
 import os
 import platform
+import subprocess
 from datetime import datetime
 from string import Template
 from typing import Any
@@ -145,6 +147,77 @@ SNIPPET_APPEND_INSTRUCTIONS = """\
 ## Additional instructions
 {instructions}
 """
+
+# ---------------------------------------------------------------------------
+# Dynamic context boundary (mirrors buildEffectiveSystemPrompt in systemPrompt.ts)
+# ---------------------------------------------------------------------------
+
+SYSTEM_PROMPT_DYNAMIC_BOUNDARY = "\n\n<dynamic_context>\n"
+
+
+@functools.lru_cache(maxsize=32)
+def get_git_context(cwd: str) -> str:
+    """
+    Return a short git summary (branch, status, recent log) for cwd.
+    Returns '' if git is unavailable or cwd is not a repo.
+    Mirrors the git context injection in buildEffectiveSystemPrompt().
+    """
+    def _run(cmd: list[str]) -> str:
+        try:
+            return subprocess.check_output(
+                cmd, cwd=cwd, stderr=subprocess.DEVNULL, text=True, timeout=5
+            ).strip()
+        except Exception:
+            return ""
+
+    branch = _run(["git", "rev-parse", "--abbrev-ref", "HEAD"])
+    if not branch:
+        return ""
+    status = _run(["git", "status", "--short"])
+    log = _run(["git", "log", "--oneline", "-5"])
+    parts = [f"## Git context\n- Branch: {branch}"]
+    if status:
+        parts.append(f"- Dirty files:\n{status}")
+    if log:
+        parts.append(f"- Recent commits:\n{log}")
+    return "\n".join(parts)
+
+
+def get_claude_md_context(cwd: str) -> str:
+    """
+    Walk from cwd up to filesystem root collecting CLAUDE.md files.
+    Also checks ~/.claude/CLAUDE.md.
+    Returns concatenated content with per-file path headers; '' if none found.
+    Mirrors CLAUDE.md loading in queryContext.ts.
+    """
+    import pathlib
+    collected: list[str] = []
+    path = pathlib.Path(cwd).resolve()
+    seen: set[pathlib.Path] = set()
+    while True:
+        candidate = path / "CLAUDE.md"
+        if candidate not in seen and candidate.is_file():
+            seen.add(candidate)
+            try:
+                content = candidate.read_text(encoding="utf-8").strip()
+                if content:
+                    collected.append(f"### {candidate}\n{content}")
+            except OSError:
+                pass
+        parent = path.parent
+        if parent == path:
+            break
+        path = parent
+    home_candidate = pathlib.Path.home() / ".claude" / "CLAUDE.md"
+    if home_candidate not in seen and home_candidate.is_file():
+        try:
+            content = home_candidate.read_text(encoding="utf-8").strip()
+            if content:
+                collected.append(f"### {home_candidate}\n{content}")
+        except OSError:
+            pass
+    return "" if not collected else "## CLAUDE.md context\n\n" + "\n\n".join(collected)
+
 
 # ---------------------------------------------------------------------------
 # Template helper

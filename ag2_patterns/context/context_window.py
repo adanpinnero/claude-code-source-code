@@ -62,6 +62,29 @@ class CompactBoundary:
 
 
 @dataclass
+class AutoCompactCircuitBreaker:
+    """
+    Skips compaction after >= max_consecutive_failures consecutive failures.
+    Mirrors the circuit-breaker pattern in autoCompact.ts.
+    """
+    max_consecutive_failures: int = 3
+    consecutive_failures: int = 0
+    total_compactions: int = 0
+    total_failures: int = 0
+
+    def should_skip(self) -> bool:
+        return self.consecutive_failures >= self.max_consecutive_failures
+
+    def record_success(self) -> None:
+        self.consecutive_failures = 0
+        self.total_compactions += 1
+
+    def record_failure(self) -> None:
+        self.consecutive_failures += 1
+        self.total_failures += 1
+
+
+@dataclass
 class ContextWindowConfig:
     """Configuration for ContextWindowManager."""
     context_limit: int = 200_000
@@ -72,6 +95,21 @@ class ContextWindowConfig:
     compact_max_output_tokens: int = COMPACT_MAX_OUTPUT_TOKENS
     # Model encoding name for tiktoken
     encoding: str = "cl100k_base"
+
+    @property
+    def effective_context_window(self) -> int:
+        """Usable context = limit - 20_000 (mirrors autoCompact.ts)."""
+        return self.context_limit - 20_000
+
+    @property
+    def auto_compact_threshold(self) -> int:
+        """Compact triggers at effective_context_window - 13_000."""
+        return self.effective_context_window - 13_000
+
+    @property
+    def blocking_limit(self) -> int:
+        """Hard block if token count exceeds effective_context_window - 3_000."""
+        return self.effective_context_window - 3_000
 
 
 # ---------------------------------------------------------------------------
@@ -114,6 +152,7 @@ class ContextWindowManager:
             encoding=self.config.encoding,
         )
         self._compact_count = 0
+        self.circuit_breaker = AutoCompactCircuitBreaker()
 
     # ------------------------------------------------------------------
     # Main interface
@@ -168,8 +207,16 @@ class ContextWindowManager:
         if not to_summarize:
             return messages
 
+        if self.circuit_breaker.should_skip():
+            return messages  # breaker open — skip compaction
+
         tokens_before = estimate_message_list_tokens(messages, self.config.encoding)
-        summary = self._summarize(to_summarize)
+        try:
+            summary = self._summarize(to_summarize)
+            self.circuit_breaker.record_success()
+        except Exception:
+            self.circuit_breaker.record_failure()
+            summary = self._naive_summary(to_summarize)
         self._compact_count += 1
 
         boundary = CompactBoundary(
@@ -280,6 +327,12 @@ class ContextWindowManager:
             "compact_count": self._compact_count,
             "context_limit": self.config.context_limit,
             "threshold_pct": self.config.compact_threshold_pct,
+            "circuit_breaker": {
+                "consecutive_failures": self.circuit_breaker.consecutive_failures,
+                "total_compactions": self.circuit_breaker.total_compactions,
+                "total_failures": self.circuit_breaker.total_failures,
+                "is_open": self.circuit_breaker.should_skip(),
+            },
         }
 
 

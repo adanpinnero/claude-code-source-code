@@ -4,16 +4,23 @@ Tool Schemas
 Define y valida el schema JSON de herramientas para AG2.
 
 Fuente original (TypeScript):
-  - src/Tool.ts          — ToolInputJSONSchema, ValidationResult
+  - src/Tool.ts          — ToolInputJSONSchema, ValidationResult, Tool<I,O,P>
   - src/tools/           — cada herramienta tiene prompt.ts + schema Zod
 
-En Claude Code, cada tool expone:
-  - name: string identificador único
-  - description: qué hace (va al modelo)
-  - input_schema: JSON Schema (tipo 'object') para validar los parámetros
+Campos del interfaz Tool<Input, Output, Progress> en el original:
+  - name / aliases
+  - inputSchema (Zod)         → aquí: parameters (JSON Schema dict)
+  - maxResultSizeChars         → si el resultado supera este límite se escribe a disco
+  - isConcurrencySafe(input)   → true = puede ejecutarse en paralelo con otras safe tools
+  - isReadOnly(input)          → true = no modifica estado (siempre concurrent-safe)
+  - isDestructive?(input)      → true = pedir confirmación extra
+  - shouldDefer?               → la tool requiere ToolSearch antes de cargarse
+  - alwaysLoad?                → siempre en el prompt inicial aunque esté deferred
+  - checkPermissions(input)    → PermissionResult pre-call
+  - validateInput?(input)      → ValidationResult pre-call
+  - call(args, ctx, ...)       → la función real
 
 En AG2 se usan function_map + tool schemas compatibles con OpenAI function calling.
-Este módulo proporciona las mismas primitivas de definición y validación.
 """
 
 from __future__ import annotations
@@ -67,20 +74,43 @@ class ToolInputJSONSchema(BaseModel):
 @dataclass
 class ToolDefinition:
     """
-    Complete definition of a tool — maps to an AG2 function_map entry.
+    Complete definition of a tool — mirrors Tool<Input, Output, Progress> from Tool.ts.
 
-    name:        unique identifier (must match function_map key)
-    description: shown to the LLM to explain when to call this tool
-    parameters:  JSON Schema for the function arguments
-    handler:     Python callable that actually runs the tool
-    requires_confirmation: if True, human_input_mode="ALWAYS" before executing
+    Fields mapping:
+      name               → tool.name
+      description        → shown to LLM; used in tool.prompt()
+      parameters         → tool.inputSchema (Zod → JSON Schema)
+      handler            → tool.call(args, ctx, ...)
+      is_concurrency_safe→ tool.isConcurrencySafe(input) — True = can run in parallel
+      is_read_only       → tool.isReadOnly(input) — True = no side-effects, always safe
+      is_destructive     → tool.isDestructive?(input) — True = extra confirmation
+      max_result_chars   → tool.maxResultSizeChars — results > this go to disk
+      should_defer       → tool.shouldDefer — requires ToolSearch to be discovered first
+      always_load        → tool.alwaysLoad — always in initial prompt even if deferred
+      requires_confirmation → derived from isDestructive / permission mode
+      tags               → ["file", "read-only", "shell", ...] for filtering
     """
     name: str
     description: str
-    parameters: dict[str, Any]  # raw JSON Schema dict
+    parameters: dict[str, Any]       # raw JSON Schema dict
     handler: Callable[..., Any] | None = None
+    # Concurrency (mirrors isConcurrencySafe / isReadOnly in Tool.ts)
+    is_concurrency_safe: bool = False  # can run in parallel with other safe tools
+    is_read_only: bool = False         # implies is_concurrency_safe = True
+    is_destructive: bool = False       # needs extra confirmation
+    # Result budget (mirrors maxResultSizeChars in Tool.ts)
+    max_result_chars: int = 100_000    # chars; above this: persist to disk + reference
+    # Deferred loading (mirrors shouldDefer / alwaysLoad in Tool.ts)
+    should_defer: bool = False
+    always_load: bool = False
+    # Legacy / convenience
     requires_confirmation: bool = False
-    tags: list[str] = field(default_factory=list)  # e.g. ["file", "read-only"]
+    tags: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        # read-only tools are always concurrency-safe (mirrors original)
+        if self.is_read_only:
+            self.is_concurrency_safe = True
 
     def to_openai_function(self) -> dict[str, Any]:
         """
