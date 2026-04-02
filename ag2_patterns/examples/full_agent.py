@@ -83,6 +83,12 @@ from ag2_patterns.retry.output_validator import OutputValidator
 from ag2_patterns.retry.retry_handler import RetryHandler
 from ag2_patterns.tools.builtin_tools import register_all_builtin_tools
 from ag2_patterns.tools.mcp_client import StubMCPClient, register_stub_mcp_tools
+from ag2_patterns.tools.task_manager import TaskStore, register_task_tools
+from ag2_patterns.tools.lsp_client import register_lsp_tools
+from ag2_patterns.execution.file_state_cache import FileStateCache
+from ag2_patterns.execution.worktree import WorktreeManager, register_worktree_tools
+from ag2_patterns.execution.config_manager import ConfigManager, register_config_tools
+from ag2_patterns.execution.plan_mode import PlanModeManager, register_plan_mode_tools
 from ag2_patterns.tools.schemas import (
     BASH_TOOL_SCHEMA,
     FILE_READ_TOOL_SCHEMA,
@@ -707,6 +713,195 @@ def demo_without_llm() -> None:
         print(f"    demo_mcp__echo: '{r_mcp.content[:60]}' ✓")
         mcp_tools = mcp_registry.filter_by_tag("mcp")
         print(f"    MCP tools registered: {[t.name for t in mcp_tools]} ✓")
+
+        # ----------------------------------------------------------------
+        # 16. TaskManager (task_create / task_get / task_list / task_update)
+        # ----------------------------------------------------------------
+        print("\n[16] TaskManager (task_create/get/list/update/output/stop):")
+        task_registry = ToolRegistry()
+        task_store = register_task_tools(task_registry)
+        task_exec = ToolExecutor(task_registry)
+
+        import json as _json2
+        import re as _re
+        r_tc = task_exec.execute("task_create", {"title": "Analyze codebase", "description": "Scan all Python files"})
+        assert not r_tc.is_error, f"task_create failed: {r_tc.content}"
+        # Response: "Created task '<id>': <title> (status=pending)"
+        id_match = _re.search(r"'([0-9a-f]+)'", r_tc.content)
+        assert id_match, f"Could not extract task id from: {r_tc.content}"
+        task_id = id_match.group(1)
+        print(f"    task_create: id={task_id} ✓")
+
+        r_tl = task_exec.execute("task_list", {})
+        assert not r_tl.is_error and task_id in r_tl.content
+        print(f"    task_list: found task ✓")
+
+        r_tu = task_exec.execute("task_update", {"task_id": task_id, "status": "running", "output": "Scanning..."})
+        assert not r_tu.is_error
+        r_tg = task_exec.execute("task_get", {"task_id": task_id})
+        t_data = _json2.loads(r_tg.content)
+        assert t_data["status"] == "running"
+        print(f"    task_update + task_get: status={t_data['status']} ✓")
+
+        r_ts = task_exec.execute("task_stop", {"task_id": task_id})
+        assert not r_ts.is_error
+        r_tg2 = task_exec.execute("task_get", {"task_id": task_id})
+        assert _json2.loads(r_tg2.content)["status"] == "killed"
+        print(f"    task_stop: status=killed ✓")
+
+        # ----------------------------------------------------------------
+        # 17. FileStateCache (record_read / record_write / is_stale / summary)
+        # ----------------------------------------------------------------
+        print("\n[17] FileStateCache (stale detection + context summary):")
+        cache = FileStateCache()
+        test_cache_file = Path(tmpdir) / "cache_test.py"
+        test_cache_file.write_text("x = 1\n", encoding="utf-8")
+
+        state_obj = cache.record_read(str(test_cache_file), "x = 1\n")
+        assert not cache.is_stale(str(test_cache_file)), "File should not be stale just after read"
+        print(f"    record_read: write_count={state_obj.write_count}, stale={cache.is_stale(str(test_cache_file))} ✓")
+
+        # Simulate external modification
+        import time as _time
+        _time.sleep(0.01)
+        test_cache_file.write_text("x = 99\n", encoding="utf-8")
+        assert cache.is_stale(str(test_cache_file)), "File should be stale after external write"
+        print(f"    is_stale after external write: True ✓")
+
+        cache.record_write(str(test_cache_file), "x = 99\n")
+        summary = cache.to_context_summary()
+        assert len(summary) > 0
+        print(f"    to_context_summary(): {len(summary)} chars ✓")
+
+        # ----------------------------------------------------------------
+        # 18. LSP tools (diagnostics / go_to_definition / find_references / format)
+        # ----------------------------------------------------------------
+        print("\n[18] LSP tools (diagnostics / go_to_def / references / format):")
+        lsp_registry = ToolRegistry()
+        register_lsp_tools(lsp_registry)
+        lsp_exec = ToolExecutor(lsp_registry)
+
+        lsp_py = Path(tmpdir) / "lsp_test.py"
+        lsp_py.write_text("def greet(name):\n    print('hello', name)\n\ngreet('world')\n", encoding="utf-8")
+
+        r_diag = lsp_exec.execute("lsp_diagnostics", {"file_path": str(lsp_py)})
+        assert not r_diag.is_error, f"lsp_diagnostics failed: {r_diag.content}"
+        print(f"    lsp_diagnostics: {r_diag.content[:60].strip()} ✓")
+
+        r_def = lsp_exec.execute("lsp_go_to_definition", {"file_path": str(lsp_py), "line": 4, "character": 0})
+        assert not r_def.is_error
+        print(f"    lsp_go_to_definition: {r_def.content[:60].strip()} ✓")
+
+        r_ref = lsp_exec.execute("lsp_find_references", {"file_path": str(lsp_py), "line": 1, "character": 4})
+        assert not r_ref.is_error
+        print(f"    lsp_find_references: {r_ref.content[:60].strip()} ✓")
+
+        r_fmt = lsp_exec.execute("lsp_format", {"file_path": str(lsp_py), "check_only": True})
+        assert not r_fmt.is_error
+        print(f"    lsp_format (check_only): {r_fmt.content[:60].strip()} ✓")
+
+        # ----------------------------------------------------------------
+        # 19. ConfigManager (get / set / list / reset)
+        # ----------------------------------------------------------------
+        print("\n[19] ConfigManager (get/set/list/reset):")
+        import tempfile as _tempfile
+        cfg_file = Path(tmpdir) / "ag2_config_test.json"
+        cfg_mgr = ConfigManager(config_path=str(cfg_file))
+
+        default_model = cfg_mgr.get("model")
+        assert default_model is not None
+        print(f"    get('model') default: {default_model} ✓")
+
+        cfg_mgr.set("model", "claude-opus-4-6")
+        assert cfg_mgr.get("model") == "claude-opus-4-6"
+        print(f"    set + get('model'): claude-opus-4-6 ✓")
+
+        cfg_mgr.reset("model")
+        assert cfg_mgr.get("model") == default_model
+        print(f"    reset('model'): back to {default_model} ✓")
+
+        all_cfg = cfg_mgr.list()
+        assert "model" in all_cfg and "max_tokens" in all_cfg
+        print(f"    list(): {len(all_cfg)} keys ✓")
+
+        # Also test via registry tools
+        cfg_reg = ToolRegistry()
+        register_config_tools(cfg_reg, manager=cfg_mgr)
+        cfg_exec = ToolExecutor(cfg_reg)
+        r_cfg_get = cfg_exec.execute("config_get", {"key": "max_tokens"})
+        assert not r_cfg_get.is_error
+        print(f"    config_get tool: {r_cfg_get.content.strip()} ✓")
+
+        # ----------------------------------------------------------------
+        # 20. PlanModeManager (enter / exit / approve / is_active)
+        # ----------------------------------------------------------------
+        print("\n[20] PlanModeManager (enter/exit/approve/reject):")
+        plan_mgr = PlanModeManager()
+        assert not plan_mgr.is_active()
+
+        enter_msg = plan_mgr.enter()
+        assert plan_mgr.is_active()
+        assert "plan" in enter_msg.lower() or len(enter_msg) > 0
+        print(f"    enter(): active=True, instruction={enter_msg[:50].strip()}... ✓")
+
+        exit_msg = plan_mgr.exit("Step 1: read files\nStep 2: write summary")
+        assert not plan_mgr.is_active()
+        assert "Step 1" in plan_mgr.get_plan()
+        print(f"    exit(plan): active=False, plan recorded ✓")
+
+        plan_mgr.approve()
+        assert plan_mgr.state.approved
+        print(f"    approve(): approved=True ✓")
+
+        # Test reject → re-enters plan mode
+        plan_mgr2 = PlanModeManager()
+        plan_mgr2.enter()
+        plan_mgr2.exit("bad plan")
+        reject_msg = plan_mgr2.reject("Too vague")
+        assert plan_mgr2.is_active(), "reject() should re-enter plan mode"
+        print(f"    reject() re-enters plan mode ✓")
+
+        # Also test via registry tools
+        plan_reg = ToolRegistry()
+        register_plan_mode_tools(plan_reg, manager=plan_mgr)
+        plan_exec = ToolExecutor(plan_reg)
+        r_enter = plan_exec.execute("enter_plan_mode", {})
+        assert not r_enter.is_error
+        print(f"    enter_plan_mode tool: {r_enter.content[:50].strip()} ✓")
+
+        # ----------------------------------------------------------------
+        # 21. QueryLoop plan_mode blocking
+        # ----------------------------------------------------------------
+        print("\n[21] QueryLoop plan_mode blocking:")
+        pm_loop = build_query_loop(
+            agent.registry,
+            config=QueryLoopConfig(plan_mode=True),
+        )
+        blocked_calls = [
+            {"name": "bash",       "input": {"command": "rm -rf /"}, "id": "pm1"},
+            {"name": "write_file", "input": {"file_path": "/tmp/x", "content": "evil"}, "id": "pm2"},
+        ]
+        pm_events = list(pm_loop.run_iter_nollm(blocked_calls))
+        blocked = [e for e in pm_events if e.event_type == "plan_mode_blocked"]
+        assert len(blocked) == 2, f"Expected 2 blocked events, got {len(blocked)}"
+        assert blocked[0].tool_name == "bash"
+        assert blocked[1].tool_name == "write_file"
+        print(f"    {len(blocked)} tool calls blocked by plan_mode ✓")
+        print(f"    '{blocked[0].content[:60]}' ✓")
+
+        # ----------------------------------------------------------------
+        # 22. REPL tool (builtin_tools)
+        # ----------------------------------------------------------------
+        print("\n[22] REPL tool (exec Python code):")
+        repl_exec = ToolExecutor(agent.registry)
+        r_repl = repl_exec.execute("repl", {"code": "result = 2 + 2\nprint(f'2+2={result}')"})
+        assert not r_repl.is_error, f"repl failed: {r_repl.content}"
+        assert "2+2=4" in r_repl.content
+        print(f"    repl('2+2'): {r_repl.content.strip()} ✓")
+
+        r_repl2 = repl_exec.execute("repl", {"code": "[x**2 for x in range(5)]"})
+        assert not r_repl2.is_error
+        print(f"    repl (expression): {r_repl2.content.strip()[:60]} ✓")
 
         # ----------------------------------------------------------------
         # Done

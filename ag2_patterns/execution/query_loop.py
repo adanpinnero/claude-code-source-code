@@ -70,6 +70,13 @@ class QueryLoopConfig:
     max_tokens: int = 8192
     temperature: float | None = None
 
+    # Extended thinking (mirrors Claude Code's thinking config)
+    extended_thinking: bool = False
+    thinking_budget_tokens: int = 10_000
+
+    # Plan mode (no tool execution, agent only describes actions)
+    plan_mode: bool = False
+
     # Permission mode
     require_confirmation: bool = False  # if True: ask user before dangerous tools
 
@@ -153,10 +160,15 @@ class LLMAdapter:
         tools: list[dict[str, Any]] | None = None,
         max_tokens: int = 8192,
         temperature: float | None = None,
+        extended_thinking: bool = False,
+        thinking_budget_tokens: int = 10_000,
     ) -> dict[str, Any]:
         """
         Single (non-streaming) call to the LLM.
         Returns the raw API response as a dict.
+
+        extended_thinking: inject Claude's thinking config (claude-* models only).
+        Mirrors the extended thinking support in Claude Code's utils/thinking.ts.
         """
         client = self._get_client()
         kwargs: dict[str, Any] = {
@@ -170,8 +182,32 @@ class LLMAdapter:
         if temperature is not None:
             kwargs["temperature"] = temperature
 
+        # Extended thinking (Anthropic Claude only, ignored by OpenAI)
+        if extended_thinking and self.model.startswith("claude-"):
+            kwargs["thinking"] = {
+                "type": "enabled",
+                "budget_tokens": thinking_budget_tokens,
+            }
+
         response = client.chat.completions.create(**kwargs)
         return response.model_dump() if hasattr(response, "model_dump") else dict(response)
+
+    def call_with_thinking(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        budget_tokens: int = 10_000,
+    ) -> dict[str, Any]:
+        """
+        Convenience wrapper to call with extended thinking enabled.
+        Mirrors utils/thinking.ts thinkingConfig injection.
+        """
+        return self.call(
+            messages=messages,
+            tools=tools,
+            extended_thinking=True,
+            thinking_budget_tokens=budget_tokens,
+        )
 
     def extract_tool_calls(
         self,
@@ -330,6 +366,8 @@ class QueryLoop:
                     tools=tools or None,
                     max_tokens=self.config.max_tokens,
                     temperature=self.config.temperature,
+                    extended_thinking=self.config.extended_thinking,
+                    thinking_budget_tokens=self.config.thinking_budget_tokens,
                 )
             except Exception as exc:
                 yield LoopEvent(event_type="error", content=str(exc), turn=turn)
@@ -368,6 +406,18 @@ class QueryLoop:
         turn: int,
     ) -> Iterator[LoopEvent]:
         """Execute tool calls using partition strategy and append results to messages."""
+        # Plan mode: block all tool execution, describe intent only
+        if self.config.plan_mode:
+            for call in tool_calls:
+                name = call.get("name", "")
+                yield LoopEvent(
+                    event_type="plan_mode_blocked",
+                    tool_name=name,
+                    content=f"[Plan Mode] Tool '{name}' call blocked — describe intent only",
+                    turn=turn,
+                )
+            return
+
         # Emit tool_call events
         for call in tool_calls:
             name = call.get("name", "")

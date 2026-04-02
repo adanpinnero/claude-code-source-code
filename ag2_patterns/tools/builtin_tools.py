@@ -124,6 +124,45 @@ AGENT_TOOL_SCHEMA = ToolInputJSONSchema(
     required=["task"],
 ).to_json_schema()
 
+REPL_TOOL_SCHEMA = ToolInputJSONSchema(
+    properties={
+        "code":    {"type": "string", "description": "Python code to execute"},
+        "timeout": {"type": "integer", "description": "Timeout in seconds (default 30)"},
+    },
+    required=["code"],
+).to_json_schema()
+
+ASK_USER_SCHEMA = ToolInputJSONSchema(
+    properties={
+        "question": {"type": "string", "description": "Question to ask the user"},
+        "options":  {
+            "type": "array",
+            "description": "Optional list of choices for the user to pick from",
+            "items": {"type": "string"},
+        },
+    },
+    required=["question"],
+).to_json_schema()
+
+SEND_MESSAGE_SCHEMA = ToolInputJSONSchema(
+    properties={
+        "message":      {"type": "string", "description": "Message content to display to the user"},
+        "message_type": {
+            "type": "string",
+            "description": "Message type: info (default) | warning | error | success",
+            "default": "info",
+        },
+    },
+    required=["message"],
+).to_json_schema()
+
+SLEEP_SCHEMA = ToolInputJSONSchema(
+    properties={
+        "seconds": {"type": "number", "description": "Number of seconds to sleep (max 60)"},
+    },
+    required=["seconds"],
+).to_json_schema()
+
 
 # ---------------------------------------------------------------------------
 # Tool implementations
@@ -451,6 +490,142 @@ def make_agent_tool(
     return agent_tool
 
 
+# -- repl (REPLTool) --------------------------------------------------------
+
+def repl(code: str, timeout: int = 30) -> str:
+    """
+    Execute Python code and return captured output.
+    Mirrors REPLTool.ts — runs code in a controlled namespace, captures
+    stdout/stderr with io.StringIO, returns printed output + result repr.
+    """
+    import io
+    import sys as _sys
+    import threading
+    import traceback as _tb
+
+    stdout_capture = io.StringIO()
+    stderr_capture = io.StringIO()
+    namespace: dict[str, Any] = {"__builtins__": __builtins__}
+    result_holder: list[Any] = [None, None]  # [result, exception]
+
+    def _run() -> None:
+        old_stdout, old_stderr = _sys.stdout, _sys.stderr
+        _sys.stdout, _sys.stderr = stdout_capture, stderr_capture
+        try:
+            # Try eval first (expression → get repr); fall back to exec (statements)
+            try:
+                result = eval(compile(code, "<repl>", "eval"), namespace)
+                result_holder[0] = result
+            except SyntaxError:
+                exec(compile(code, "<repl>", "exec"), namespace)
+        except Exception:
+            result_holder[1] = _tb.format_exc()
+        finally:
+            _sys.stdout, _sys.stderr = old_stdout, old_stderr
+
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    t.join(timeout)
+    if t.is_alive():
+        return f"Error: REPL timed out after {timeout}s"
+
+    out = stdout_capture.getvalue()
+    err = stderr_capture.getvalue()
+    exc = result_holder[1]
+    val = result_holder[0]
+
+    parts: list[str] = []
+    if out:
+        parts.append(out.rstrip())
+    if err:
+        parts.append(f"[stderr]\n{err.rstrip()}")
+    if exc:
+        parts.append(f"[error]\n{exc.rstrip()}")
+    elif val is not None:
+        parts.append(f"[result] {repr(val)}")
+
+    return "\n".join(parts) if parts else "(no output)"
+
+
+# -- ask_user (AskUserQuestionTool) ----------------------------------------
+
+# Global callback so callers can replace input() with a custom handler
+_ASK_USER_CALLBACK: Any = None
+
+
+def set_ask_user_callback(fn: Any) -> None:
+    """Replace the default input() prompt with a custom handler."""
+    global _ASK_USER_CALLBACK
+    _ASK_USER_CALLBACK = fn
+
+
+def ask_user(question: str, options: list[str] | None = None) -> str:
+    """
+    Ask the user a question and return their answer.
+    Mirrors AskUserQuestionTool.ts — supports free-text and multiple-choice.
+    In non-interactive (piped) mode, returns a descriptive stub.
+    """
+    if _ASK_USER_CALLBACK:
+        return str(_ASK_USER_CALLBACK(question, options or []))
+
+    prompt = question
+    if options:
+        prompt += f"\nOptions: {', '.join(options)}"
+    prompt += "\n> "
+
+    try:
+        answer = input(prompt).strip()
+        return answer or "(no answer)"
+    except (EOFError, KeyboardInterrupt):
+        return "(non-interactive mode: question skipped)"
+
+
+# -- send_message (BriefTool/SendMessageTool) --------------------------------
+
+# Global callback so AG2 agents can intercept messages
+_SEND_MESSAGE_CALLBACK: Any = None
+
+
+def set_send_message_callback(fn: Any) -> None:
+    """Replace stdout print with a custom message handler."""
+    global _SEND_MESSAGE_CALLBACK
+    _SEND_MESSAGE_CALLBACK = fn
+
+
+def send_message(message: str, message_type: str = "info") -> str:
+    """
+    Display a message to the user.
+    Mirrors BriefTool / SendMessageTool — used by agents to surface
+    status updates, warnings, and results to the user interface.
+    """
+    icons = {"info": "ℹ", "warning": "⚠", "error": "✗", "success": "✓"}
+    icon = icons.get(message_type, "•")
+    formatted = f"[{icon} {message_type.upper()}] {message}"
+
+    if _SEND_MESSAGE_CALLBACK:
+        _SEND_MESSAGE_CALLBACK(formatted)
+    else:
+        print(formatted)
+
+    return f"Message sent: {message[:100]}"
+
+
+# -- sleep (SleepTool) -------------------------------------------------------
+
+def sleep(seconds: float) -> str:
+    """
+    Wait for the specified number of seconds.
+    Mirrors SleepTool.ts — used in scheduled/proactive agent flows.
+    Capped at 60s to prevent runaway waits.
+    """
+    import time as _time
+    capped = min(float(seconds), 60.0)
+    start = _time.perf_counter()
+    _time.sleep(capped)
+    elapsed = _time.perf_counter() - start
+    return f"Slept {elapsed:.2f}s"
+
+
 # ---------------------------------------------------------------------------
 # Registration helper
 # ---------------------------------------------------------------------------
@@ -553,6 +728,60 @@ def register_all_builtin_tools(
             handler=notebook_edit,
             is_read_only=False,
             tags=["notebook", "file"],
+        ))
+
+    # ------------------------------------------------------------------
+    # REPL / interactive tools
+    # ------------------------------------------------------------------
+
+    if "repl" not in existing:
+        registry.add(ToolDefinition(
+            name="repl",
+            description=(
+                "Execute Python code and return the output. "
+                "Captures stdout, stderr, and the expression result. "
+                "Use for calculations, data processing, or testing code snippets."
+            ),
+            parameters=REPL_TOOL_SCHEMA,
+            handler=repl,
+            is_read_only=False,
+            tags=["code", "repl"],
+        ))
+
+    if "ask_user" not in existing:
+        registry.add(ToolDefinition(
+            name="ask_user",
+            description=(
+                "Ask the user a question and wait for their response. "
+                "Use when you need clarification or a decision before proceeding."
+            ),
+            parameters=ASK_USER_SCHEMA,
+            handler=ask_user,
+            is_read_only=True,
+            tags=["interaction"],
+        ))
+
+    if "send_message" not in existing:
+        registry.add(ToolDefinition(
+            name="send_message",
+            description=(
+                "Send a message to the user (info, warning, error, or success). "
+                "Use to surface status updates or important findings."
+            ),
+            parameters=SEND_MESSAGE_SCHEMA,
+            handler=send_message,
+            is_read_only=True,
+            tags=["interaction"],
+        ))
+
+    if "sleep" not in existing:
+        registry.add(ToolDefinition(
+            name="sleep",
+            description="Wait for a specified number of seconds (max 60).",
+            parameters=SLEEP_SCHEMA,
+            handler=sleep,
+            is_read_only=True,
+            tags=["utility"],
         ))
 
     # ------------------------------------------------------------------
