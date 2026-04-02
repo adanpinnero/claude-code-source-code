@@ -1,3 +1,7 @@
 node_modules/
 build-src/
 dist/
+__pycache__/
+*.pyc
+*.pyo
+.env
